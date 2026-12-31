@@ -312,14 +312,47 @@ export class YajuChatRoom extends DurableObject {
     if (typeof this.ctx.getWebSockets === 'function') {
       return this.ctx
         .getWebSockets()
-        .filter((ws) => ws !== excludeWs && (typeof ws.readyState !== 'number' || ws.readyState === 1))
+        .filter(
+          (ws) =>
+            ws !== excludeWs &&
+            (typeof ws.readyState !== 'number' || ws.readyState === 1) &&
+            this.isSocketActive(ws)
+        )
         .length;
     }
     let count = 0;
     for (const ws of this.sessions.keys()) {
-      if (ws !== excludeWs) count += 1;
+      if (ws !== excludeWs && this.isSocketActive(ws)) count += 1;
     }
     return count;
+  }
+
+  isSocketActive(ws) {
+    const session = this.sessions.get(ws) || (typeof ws.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null);
+    if (session && session.active === false) return false;
+    return true;
+  }
+
+  markSocketInactive(ws, reason = 'inactive') {
+    const session = this.sessions.get(ws) || (typeof ws.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null);
+    const wasActive = !(session && session.active === false);
+    const next = { ...(session || {}), active: false };
+    if (typeof ws.serializeAttachment === 'function') {
+      try {
+        ws.serializeAttachment(next);
+      } catch {
+        // ignore
+      }
+    }
+    this.sessions.delete(ws);
+    if (wasActive) {
+      this.broadcast({ type: 'presence', online: this.getOnlineCount(ws) }, ws);
+    }
+    try {
+      ws.close(1000, reason);
+    } catch {
+      // ignore
+    }
   }
 
   getMessages({ after = 0, limit = DEFAULT_FETCH_LIMIT } = {}) {
@@ -707,7 +740,7 @@ export class YajuChatRoom extends DurableObject {
       : Array.from(this.sessions.keys());
 
     for (const ws of sockets) {
-      if (excludeWs && ws === excludeWs) continue;
+      if ((excludeWs && ws === excludeWs) || !this.isSocketActive(ws)) continue;
       try {
         ws.send(encoded);
       } catch {
@@ -754,6 +787,7 @@ export class YajuChatRoom extends DurableObject {
         sid: crypto.randomUUID(),
         clientKey,
         connectedAt: Date.now(),
+        active: true,
       };
       if (typeof server.serializeAttachment === 'function') {
         server.serializeAttachment(attachment);
@@ -950,6 +984,11 @@ export class YajuChatRoom extends DurableObject {
       return;
     }
 
+    if (payload.type === 'inactive') {
+      this.markSocketInactive(ws, 'inactive');
+      return;
+    }
+
     if (payload.type !== 'message') {
       ws.send(JSON.stringify({ type: 'error', code: 'UNKNOWN_TYPE', message: '未対応のメッセージ種別です。' }));
       return;
@@ -976,23 +1015,29 @@ export class YajuChatRoom extends DurableObject {
   }
 
   async webSocketClose(ws, code, reason) {
+    const wasActive = this.isSocketActive(ws);
     this.sessions.delete(ws);
     try {
       ws.close(code, reason);
     } catch {
       // ignore
     }
-    this.broadcast({ type: 'presence', online: this.getOnlineCount(ws) }, ws);
+    if (wasActive) {
+      this.broadcast({ type: 'presence', online: this.getOnlineCount(ws) }, ws);
+    }
   }
 
   async webSocketError(ws) {
+    const wasActive = this.isSocketActive(ws);
     this.sessions.delete(ws);
     try {
       ws.close(1011, 'socket error');
     } catch {
       // ignore
     }
-    this.broadcast({ type: 'presence', online: this.getOnlineCount(ws) }, ws);
+    if (wasActive) {
+      this.broadcast({ type: 'presence', online: this.getOnlineCount(ws) }, ws);
+    }
   }
 }
 
