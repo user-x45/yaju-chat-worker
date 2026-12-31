@@ -13,7 +13,13 @@ const DEFAULT_RATE_LIMIT_MAX_POSTS = 5;
 const DEFAULT_MIN_POST_INTERVAL_MS = 1_500;
 const DEFAULT_DUPLICATE_WINDOW_MS = 10_000;
 const DEFAULT_MAX_WS_CLIENTS = 200;
+const DEFAULT_DELETE_RATE_LIMIT_MAX = 15;
+const DEFAULT_DELETE_RATE_LIMIT_WINDOW_MS = 10_000;
+const DEFAULT_FALLBACK_DELETED_WINDOW_MS = 10 * 60 * 1000;
 const INTERNAL_CLIENT_KEY_HEADER = 'X-Yaju-Client-Key';
+const DELETE_TOKEN_HEADER = 'X-Yaju-Delete-Token';
+const DELETE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+const MESSAGE_ITEM_ROUTE_RE = /^\/api\/messages\/(\d+)$/;
 
 const textEncoder = new TextEncoder();
 
@@ -79,8 +85,8 @@ function buildCorsHeaders(origin, env) {
   if (origin && isOriginAllowed(origin, env)) {
     const patterns = getAllowedOrigins(env);
     headers.set('Access-Control-Allow-Origin', patterns.includes('*') ? '*' : origin);
-    headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    headers.set('Access-Control-Allow-Headers', 'Content-Type');
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    headers.set('Access-Control-Allow-Headers', 'Content-Type, X-Yaju-Delete-Token');
     headers.set('Access-Control-Expose-Headers', 'Retry-After');
     headers.set('Access-Control-Max-Age', '86400');
   }
@@ -146,6 +152,29 @@ async function computeSenderTag(clientKey, clientId) {
     : `ck:${clientKey}`;
   const hex = await sha256Hex(`tag|${seed}`);
   return hex.slice(0, 6);
+}
+
+async function hashDeleteToken(token) {
+  return sha256Hex(`yaju-del-v1|${token}`);
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ab = textEncoder.encode(a);
+  const bb = textEncoder.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i += 1) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+function parseMessageId(raw) {
+  if (!/^\d+$/.test(String(raw ?? ''))) return null;
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  return id;
 }
 
 async function readJsonBodyWithLimit(request, maxBytes = MAX_BODY_BYTES) {
@@ -217,11 +246,27 @@ export class YajuChatRoom extends DurableObject {
           name TEXT NOT NULL,
           text TEXT NOT NULL,
           sender_tag TEXT NOT NULL,
-          created_at INTEGER NOT NULL
+          created_at INTEGER NOT NULL,
+          delete_token_hash TEXT
+        )
+      `);
+      // 既存SQLiteデータベース向けの安全なカラム追加
+      const columns = this.sql.exec('PRAGMA table_info(messages)').toArray();
+      if (!columns.some((col) => col && col.name === 'delete_token_hash')) {
+        this.sql.exec('ALTER TABLE messages ADD COLUMN delete_token_hash TEXT');
+      }
+      this.sql.exec(`
+        CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages (created_at DESC)
+      `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS deleted_messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          message_id INTEGER NOT NULL,
+          deleted_at INTEGER NOT NULL
         )
       `);
       this.sql.exec(`
-        CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages (created_at DESC)
+        CREATE INDEX IF NOT EXISTS idx_deleted_messages_deleted_at ON deleted_messages (deleted_at DESC)
       `);
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS rate_limits (
@@ -258,6 +303,8 @@ export class YajuChatRoom extends DurableObject {
       rateMaxPosts: parsePositiveInt(this.env.RATE_LIMIT_MAX_POSTS, DEFAULT_RATE_LIMIT_MAX_POSTS, 1, 60),
       minPostIntervalMs: parsePositiveInt(this.env.MIN_POST_INTERVAL_MS, DEFAULT_MIN_POST_INTERVAL_MS, 0, 60_000),
       maxWsClients: parsePositiveInt(this.env.MAX_WS_CLIENTS, DEFAULT_MAX_WS_CLIENTS, 1, 2000),
+      deleteRateMax: parsePositiveInt(this.env.DELETE_RATE_LIMIT_MAX, DEFAULT_DELETE_RATE_LIMIT_MAX, 1, 120),
+      deleteRateWindowMs: parsePositiveInt(this.env.DELETE_RATE_LIMIT_WINDOW_MS, DEFAULT_DELETE_RATE_LIMIT_WINDOW_MS, 1000, 300_000),
     };
   }
 
@@ -317,8 +364,77 @@ export class YajuChatRoom extends DurableObject {
     }));
   }
 
+  getLatestDeletedSeq() {
+    const row = this.sql.exec('SELECT MAX(seq) AS max_seq FROM deleted_messages').toArray()[0];
+    return row && row.max_seq !== null && row.max_seq !== undefined ? Number(row.max_seq) : 0;
+  }
+
+  getDeletedIds({ afterDeleted = null, hasAfter = false } = {}) {
+    const latestSeq = this.getLatestDeletedSeq();
+    const maxItems = Math.max(DEFAULT_MAX_MESSAGES, this.getLimits().maxMessages);
+
+    if (afterDeleted !== null) {
+      const safeSeq = Math.max(0, Number.parseInt(String(afterDeleted), 10) || 0);
+      const rows = this.sql
+        .exec(
+          `SELECT seq, message_id
+           FROM deleted_messages
+           WHERE seq > ?
+           ORDER BY seq ASC
+           LIMIT ?`,
+          safeSeq,
+          maxItems
+        )
+        .toArray();
+      const seen = new Set();
+      const deletedIds = [];
+      for (const row of rows) {
+        const id = Number(row.message_id);
+        if (Number.isFinite(id) && !seen.has(id)) {
+          seen.add(id);
+          deletedIds.push(id);
+        }
+      }
+      const nextSeq = rows.length > 0 ? Number(rows[rows.length - 1].seq) : Math.max(safeSeq, latestSeq);
+      return { deletedIds, deletedSeq: nextSeq };
+    }
+
+    if (hasAfter) {
+      const since = Date.now() - DEFAULT_FALLBACK_DELETED_WINDOW_MS;
+      const rows = this.sql
+        .exec(
+          `SELECT message_id
+           FROM deleted_messages
+           WHERE deleted_at >= ?
+           ORDER BY seq DESC
+           LIMIT ?`,
+          since,
+          maxItems
+        )
+        .toArray();
+      const seen = new Set();
+      const deletedIds = [];
+      for (const row of rows) {
+        const id = Number(row.message_id);
+        if (Number.isFinite(id) && !seen.has(id)) {
+          seen.add(id);
+          deletedIds.push(id);
+        }
+      }
+      return { deletedIds, deletedSeq: latestSeq };
+    }
+
+    return { deletedIds: [], deletedSeq: latestSeq };
+  }
+
   cleanupRateState(now, windowMs) {
-    const maxAge = Math.max(windowMs, DEFAULT_DUPLICATE_WINDOW_MS, this.getLimits().minPostIntervalMs) * 2;
+    const limits = this.getLimits();
+    const maxAge = Math.max(
+      windowMs,
+      limits.deleteRateWindowMs,
+      DEFAULT_DUPLICATE_WINDOW_MS,
+      limits.minPostIntervalMs
+    ) * 2;
     if (now - this.lastRateCleanup < 30_000) return;
     this.lastRateCleanup = now;
     this.sql.exec('DELETE FROM rate_limits WHERE updated_at < ?', now - maxAge);
@@ -389,6 +505,40 @@ export class YajuChatRoom extends DurableObject {
     return { ok: true };
   }
 
+  checkDeleteRateLimit(clientKey, now) {
+    const { deleteRateMax, deleteRateWindowMs } = this.getLimits();
+    this.cleanupRateState(now, deleteRateWindowMs);
+    const storageKey = `del:${clientKey}`;
+    const row = this.sql.exec('SELECT state FROM rate_limits WHERE client_key = ?', storageKey).toArray()[0];
+    const entry = row ? JSON.parse(row.state) : { timestamps: [] };
+    const timestamps = Array.isArray(entry.timestamps)
+      ? entry.timestamps.filter((ts) => now - ts < deleteRateWindowMs)
+      : [];
+
+    if (timestamps.length >= deleteRateMax) {
+      const oldest = timestamps[0];
+      const waitMs = Math.max(1000, deleteRateWindowMs - (now - oldest));
+      const retryAfterSec = Math.max(1, Math.ceil(waitMs / 1000));
+      return {
+        ok: false,
+        status: 429,
+        code: 'DELETE_RATE_LIMIT',
+        retryAfterSec,
+        error: `削除操作が多すぎます。${retryAfterSec} 秒ほど待ってください。`,
+      };
+    }
+
+    timestamps.push(now);
+    this.sql.exec(
+      `INSERT INTO rate_limits (client_key, state, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(client_key) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at`,
+      storageKey,
+      JSON.stringify({ timestamps }),
+      now
+    );
+    return { ok: true };
+  }
+
   async submitMessage(payload, clientKey) {
     const rawName = payload.name ?? '';
     if (typeof rawName !== 'string') {
@@ -421,6 +571,19 @@ export class YajuChatRoom extends DurableObject {
       return { ok: false, status: 400, code: 'EMPTY_TEXT', error: 'メッセージを入力してください。' };
     }
 
+    let deleteTokenHash = null;
+    if (payload.deleteToken !== undefined && payload.deleteToken !== null && payload.deleteToken !== '') {
+      if (typeof payload.deleteToken !== 'string' || !DELETE_TOKEN_RE.test(payload.deleteToken)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_DELETE_TOKEN',
+          error: '削除トークンの形式が正しくありません。',
+        };
+      }
+      deleteTokenHash = await hashDeleteToken(payload.deleteToken);
+    }
+
     const senderTag = await computeSenderTag(clientKey || 'local', payload.clientId);
     const messageHash = await sha256Hex(cleanText);
     const now = Date.now();
@@ -432,11 +595,12 @@ export class YajuChatRoom extends DurableObject {
     const { maxMessages } = this.getLimits();
 
     this.sql.exec(
-      `INSERT INTO messages (name, text, sender_tag, created_at) VALUES (?, ?, ?, ?)`,
+      `INSERT INTO messages (name, text, sender_tag, created_at, delete_token_hash) VALUES (?, ?, ?, ?, ?)`,
       name,
       cleanText,
       senderTag,
-      now
+      now,
+      deleteTokenHash
     );
     const inserted = this.sql.exec(`SELECT last_insert_rowid() AS id`).one();
     const id = Number(inserted.id);
@@ -454,6 +618,86 @@ export class YajuChatRoom extends DurableObject {
     this.broadcast({ type: 'message', message, online });
 
     return { ok: true, message, online };
+  }
+
+  async deleteMessage(messageId, rawDeleteToken, clientKey) {
+    const now = Date.now();
+    const rate = this.checkDeleteRateLimit(clientKey || 'local', now);
+    if (!rate.ok) {
+      return rate;
+    }
+
+    if (typeof rawDeleteToken !== 'string' || rawDeleteToken.length === 0) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'MISSING_DELETE_TOKEN',
+        error: '削除に必要な認証情報がありません。',
+      };
+    }
+    if (!DELETE_TOKEN_RE.test(rawDeleteToken)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'DELETE_FORBIDDEN',
+        error: 'このメッセージを削除する権限がありません。',
+      };
+    }
+
+    const row = this.sql
+      .exec('SELECT id, delete_token_hash FROM messages WHERE id = ?', messageId)
+      .toArray()[0];
+    if (!row) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'MESSAGE_NOT_FOUND',
+        error: '指定されたメッセージが見つかりません。',
+      };
+    }
+
+    const storedHash = row.delete_token_hash;
+    if (typeof storedHash !== 'string' || storedHash.length === 0) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'DELETE_FORBIDDEN',
+        error: 'このメッセージは削除できません。',
+      };
+    }
+
+    const providedHash = await hashDeleteToken(rawDeleteToken);
+    if (!timingSafeEqualStr(storedHash, providedHash)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'DELETE_FORBIDDEN',
+        error: '本人が投稿したメッセージのみ削除できます。',
+      };
+    }
+
+    this.sql.exec('DELETE FROM messages WHERE id = ?', messageId);
+    this.sql.exec(
+      'INSERT INTO deleted_messages (message_id, deleted_at) VALUES (?, ?)',
+      messageId,
+      now
+    );
+    const inserted = this.sql.exec('SELECT last_insert_rowid() AS seq').one();
+    const deletedSeq = Number(inserted.seq);
+
+    const maxTombstones = Math.max(DEFAULT_MAX_MESSAGES * 2, this.getLimits().maxMessages * 2);
+    this.sql.exec(
+      `DELETE FROM deleted_messages
+       WHERE seq NOT IN (
+         SELECT seq FROM deleted_messages ORDER BY seq DESC LIMIT ?
+       )`,
+      maxTombstones
+    );
+
+    const online = this.getOnlineCount();
+    this.broadcast({ type: 'delete', id: messageId, deletedSeq, online });
+
+    return { ok: true, id: messageId, deletedSeq, online };
   }
 
   broadcast(payload, excludeWs = null) {
@@ -517,6 +761,7 @@ export class YajuChatRoom extends DurableObject {
       this.sessions.set(server, attachment);
 
       const messages = this.getMessages({ limit: DEFAULT_FETCH_LIMIT });
+      const deletedSeq = this.getLatestDeletedSeq();
       const online = this.getOnlineCount();
       try {
         server.send(
@@ -525,6 +770,7 @@ export class YajuChatRoom extends DurableObject {
             messages,
             online,
             latestId: messages.length > 0 ? messages[messages.length - 1].id : 0,
+            deletedSeq,
             serverTime: Date.now(),
           })
         );
@@ -558,9 +804,14 @@ export class YajuChatRoom extends DurableObject {
     }
 
     if (url.pathname === '/api/messages' && request.method === 'GET') {
+      const hasAfter = url.searchParams.has('after') && (Number.parseInt(url.searchParams.get('after') || '0', 10) || 0) > 0;
       const after = url.searchParams.get('after') || '0';
+      const afterDeleted = url.searchParams.has('afterDeleted')
+        ? url.searchParams.get('afterDeleted')
+        : null;
       const limit = url.searchParams.get('limit') || String(DEFAULT_FETCH_LIMIT);
       const messages = this.getMessages({ after, limit });
+      const { deletedIds, deletedSeq } = this.getDeletedIds({ afterDeleted, hasAfter });
       const latestId = messages.length > 0
         ? messages[messages.length - 1].id
         : Math.max(0, Number.parseInt(after, 10) || 0);
@@ -568,6 +819,8 @@ export class YajuChatRoom extends DurableObject {
         {
           ok: true,
           messages,
+          deletedIds,
+          deletedSeq,
           latestId,
           online: this.getOnlineCount(),
           serverTime: Date.now(),
@@ -614,6 +867,39 @@ export class YajuChatRoom extends DurableObject {
       return jsonResponse(
         { ok: true, message: result.message, online: result.online },
         201,
+        origin,
+        this.env
+      );
+    }
+
+    const deleteMatch = MESSAGE_ITEM_ROUTE_RE.exec(url.pathname);
+    if (deleteMatch && request.method === 'DELETE') {
+      const messageId = parseMessageId(deleteMatch[1]);
+      if (messageId === null) {
+        return jsonResponse(
+          { ok: false, code: 'INVALID_MESSAGE_ID', error: 'メッセージIDが正しくありません。' },
+          400,
+          origin,
+          this.env
+        );
+      }
+
+      const rawToken = (request.headers.get(DELETE_TOKEN_HEADER) || '').trim();
+      const result = await this.deleteMessage(messageId, rawToken, clientKey);
+      if (!result.ok) {
+        const extraHeaders = result.retryAfterSec ? { 'Retry-After': result.retryAfterSec } : {};
+        return jsonResponse(
+          { ok: false, code: result.code, error: result.error },
+          result.status,
+          origin,
+          this.env,
+          extraHeaders
+        );
+      }
+
+      return jsonResponse(
+        { ok: true, id: result.id, deletedSeq: result.deletedSeq, online: result.online },
+        200,
         origin,
         this.env
       );
@@ -739,7 +1025,8 @@ export default {
     }
 
     const allowedRoutes = new Set(['/', '/api/health', '/api/messages', '/ws']);
-    if (!allowedRoutes.has(url.pathname)) {
+    const isMessageItemRoute = MESSAGE_ITEM_ROUTE_RE.test(url.pathname) && request.method === 'DELETE';
+    if (!allowedRoutes.has(url.pathname) && !isMessageItemRoute) {
       return jsonResponse({ ok: false, error: 'Not Found' }, 404, origin, env);
     }
 
