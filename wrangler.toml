@@ -1,0 +1,24 @@
+name = "yaju-chat-worker"
+main = "src/index.js"
+compatibility_date = "2026-04-07"
+
+[vars]
+# カンマ区切りで許可するフロントエンドのオリジンを指定します。
+# サブドメインワイルドカード（例: https://*.yaju-2027.pages.dev）にも対応しています。
+ALLOWED_ORIGINS = "https://yaju-2027.pages.dev,https://*.yaju-2027.pages.dev,http://localhost:8787,http://127.0.0.1:8787,http://localhost:8080,http://127.0.0.1:8080"
+# 保存する最大メッセージ件数（古い順に自動削除）
+MAX_MESSAGES = "200"
+# レート制限設定（ミリ秒 / 件数）
+RATE_LIMIT_WINDOW_MS = "10000"
+RATE_LIMIT_MAX_POSTS = "5"
+MIN_POST_INTERVAL_MS = "1500"
+# 同時WebSocket接続の上限
+MAX_WS_CLIENTS = "200"
+
+[[durable_objects.bindings]]
+name = "YAJU_CHAT"
+class_name = "YajuChatRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["YajuChatRoom"]

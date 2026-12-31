@@ -1,0 +1,15 @@
+{
+  "name": "yaju-chat-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "野獣チャット用 Cloudflare Workers (SQLite Durable Objects + WebSocket / HTTP API)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/worker.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
